@@ -29,12 +29,14 @@ function fixture({ version = '0.1.25', event = {}, responses = {} } = {}) {
   const metadata = releaseMetadata({ name, version }, { version }, { version }, env);
   const urls = {
     tag: `${api}/git/ref/tags/v${version}`,
+    main: `${api}/git/ref/heads/main`,
     annotation: `${api}/git/tags/${annotatedSha}`,
     registry: `https://registry.npmjs.org/${encodeURIComponent(name)}/${version}`,
     release: `${api}/releases/tags/v${version}`,
   };
   const defaults = {
-    tag: reply(200, { object: { type: 'commit', sha: headSha } }),
+    tag: reply(200, { ref: `refs/tags/v${version}`, object: { type: 'commit', sha: headSha } }),
+    main: reply(200, { ref: 'refs/heads/main', object: { type: 'commit', sha: headSha } }),
     annotation: reply(200, { object: { type: 'commit', sha: headSha } }),
     registry: reply(404, `version not found: ${version}`),
     release: reply(404, { message: 'Not Found' }),
@@ -57,7 +59,7 @@ function fixture({ version = '0.1.25', event = {}, responses = {} } = {}) {
     return response;
   };
   return {
-    env, metadata, calls, urls,
+    env, metadata, calls, urls, fetchImpl,
     run: (overrides = {}) => releaseDecision({ metadata, env, headSha, fetchImpl, ...overrides }),
   };
 }
@@ -259,7 +261,9 @@ test('workflow retains PR/main validation and requires it before a version-tag p
   assert.match(validate, /^      - run: npm test$/m);
   assert.match(validate, /run: node scripts\/release-gate\.mjs --validate/);
   assert.match(release, /^    needs: validate$/m);
-  assert.match(release, /^    if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\)$/m);
+  assert.ok(release.includes(`    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_sha == github.sha)`));
 });
 
 test('every release step after preflight requires the affirmative publish gate', () => {
@@ -290,4 +294,106 @@ test('workflow retains existing signing, runner, serialization and OIDC boundari
   assert.equal((workflow.match(/secrets\.ORGX_MANIFEST_SIGNING_KEY/g) ?? []).length, 1);
   assert.match(release, /^    permissions:\n      contents: write\n      id-token: write$/m);
   assert.match(release, /^    concurrency:\n      group: npm-release\n      cancel-in-progress: false$/m);
+});
+
+test('manual workflow requires two explicit values and keeps untrusted inputs out of commands', () => {
+  assert.match(workflow, /^  workflow_dispatch:\n    inputs:/m);
+  for (const key of ['release_sha', 'release_tag']) {
+    assert.ok(workflow.includes(`      ${key}:\n`));
+  }
+  assert.equal(workflow.match(/required: true\n        type: string/g).length, 2);
+  assert.ok(validate.includes("if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'"));
+  assert.doesNotMatch(workflow, /\$\{\{[^}]*inputs\.|^\s+GITHUB_(?:SHA|REF|EVENT_NAME):/m);
+});
+
+const inputs = { release_sha: headSha, release_tag: 'v0.1.25' };
+function dispatch({ event, responses, existing = false, createStatus = 201, moved = false } = {}) {
+  const base = fixture({
+    event: {
+      GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main',
+      GITHUB_REF_NAME: 'main', GITHUB_REF_TYPE: 'branch', ...event,
+    },
+    responses,
+  });
+  const writes = [];
+  const fetchImpl = async (url, options) => {
+    if (options.method === 'POST') {
+      assert.equal(url, `${api}/git/refs`);
+      assert.equal(options.redirect, 'error');
+      assert.ok(options.signal instanceof AbortSignal);
+      assert.equal(options.headers.Authorization, 'Bearer test-token');
+      writes.push(JSON.parse(options.body));
+      return reply(createStatus, {});
+    }
+    if (!existing && !writes.length && url === base.urls.tag) {
+      return reply(404, { message: 'Not Found' });
+    }
+    if (moved && writes.length && url === base.urls.main) {
+      return reply(200, { ref: 'refs/heads/main', object: { type: 'commit', sha: otherSha } });
+    }
+    return base.fetchImpl(url, options);
+  };
+  return { ...base, writes, run: (overrides) => base.run({ inputs, fetchImpl, ...overrides }) };
+}
+
+test('a main dispatch creates only the absent tag, then rechecks main, tag, npm and GitHub', async () => {
+  const d = dispatch();
+  assert.equal((await d.run()).publish, true);
+  assert.deepEqual(d.writes, [{ ref: 'refs/tags/v0.1.25', sha: headSha }]);
+  assert.deepEqual(d.calls.map(c => c.url), ['registry', 'release', 'main', 'main', 'tag', 'registry', 'release']
+    .map(k => d.urls[k]));
+});
+
+test('missing, stale or malformed dispatch inputs fail before remote requests', async () => {
+  for (const overrides of [
+    { inputs: undefined }, { inputs: { ...inputs, release_sha: headSha.slice(0, 7) } },
+    { inputs: { ...inputs, release_sha: otherSha } }, { inputs: { ...inputs, release_tag: 'v0.1.26' } },
+    { inputs: { ...inputs, release_tag: 'v0.1.25\nforce' } }, { headSha: otherSha },
+  ]) {
+    const d = dispatch();
+    await assert.rejects(d.run(overrides), /exact main checkout/);
+    assert.equal(d.calls.length + d.writes.length, 0);
+  }
+  const offMain = dispatch({ event: { GITHUB_REF: 'refs/heads/feature', GITHUB_REF_NAME: 'feature' } });
+  assert.equal((await offMain.run()).publish, false);
+  assert.equal(offMain.calls.length + offMain.writes.length, 0);
+});
+
+test('manual retries never overwrite an existing tag or restore partial releases', async () => {
+  const retry = dispatch({ existing: true });
+  assert.equal((await retry.run()).publish, true);
+  assert.equal(retry.writes.length, 0);
+  for (const responses of [
+    { registry: reply(200, { name, version: '0.1.25' }) },
+    { release: reply(200, { id: 1, tag_name: 'v0.1.25', assets: [] }) },
+  ]) {
+    const d = dispatch({ responses });
+    assert.equal((await d.run()).publish, false);
+    assert.equal(d.writes.length, 0);
+  }
+});
+
+test('a stale main or inconclusive lookup cannot authorize tag creation', async () => {
+  for (const [key, response] of [
+    ['main', reply(200, { ref: 'refs/heads/main', object: { type: 'commit', sha: otherSha } })],
+    ['release', reply(403, {})], ['registry', reply(503, {})], ['tag', reply(404, {})],
+    ['tag', reply(200, { ref: 'refs/tags/v0.1.25', object: { type: 'commit', sha: otherSha } })],
+  ]) {
+    const d = dispatch({ responses: { [key]: response }, existing: key === 'tag' });
+    await assert.rejects(d.run());
+    assert.equal(d.writes.length, 0);
+  }
+});
+
+test('manual tag creation races, main movement, missing or rebound remote tags fail closed', async () => {
+  for (const options of [
+    { createStatus: 422 }, { moved: true },
+    { responses: { tag: reply(404, { message: 'Not Found' }) } },
+    { responses: { tag: reply(200, { ref: 'refs/tags/v0.1.25', object: { type: 'commit', sha: otherSha } }) } },
+    { responses: { tag: reply(200, { ref: 'refs/tags/v0.1.26', object: { type: 'commit', sha: headSha } }) } },
+  ]) {
+    const d = dispatch(options);
+    await assert.rejects(d.run());
+    assert.equal(d.writes.length, 1);
+  }
 });

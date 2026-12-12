@@ -7,12 +7,23 @@ on:
       - main
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Full 40-character SHA of the current main commit
+        required: true
+        type: string
+      release_tag:
+        description: Exact manifest version prefixed with v
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   validate:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -45,7 +56,9 @@ jobs:
 
   release:
     needs: validate
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_sha == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
