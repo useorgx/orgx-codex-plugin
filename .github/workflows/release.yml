@@ -7,37 +7,58 @@ on:
       - main
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Full 40-character SHA of the current main commit
+        required: true
+        type: string
+      release_tag:
+        description: Exact manifest version prefixed with v
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   validate:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: ci-validate-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - name: Validate release identity
+        run: node scripts/release-gate.mjs --validate
       - name: Stamp manifest fingerprint from the packed file set
         run: node scripts/stamp-manifest.mjs
         env:
           ORGX_MANIFEST_SIGNING_KEY: ${{ secrets.ORGX_MANIFEST_SIGNING_KEY }}
       - run: mkdir -p artifacts && npm pack --pack-destination artifacts
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validated-release-tarball
           path: artifacts/*.tgz
           if-no-files-found: error
+          retention-days: 7
 
   release:
     needs: validate
-    if: github.event_name == 'push'
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_sha == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -51,73 +72,60 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
+      - name: Check immutable release identity
+        id: release
+        run: node scripts/release-gate.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: Install trusted publishing npm
+        if: steps.release.outputs.publish == 'true'
         run: npm install --global npm@11.18.0
 
       - name: Download validated package
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.release.outputs.publish == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: validated-release-tarball
           path: artifacts
 
-      - name: Resolve release metadata
-        id: release
-        run: |
-          node - <<'NODE' >> "$GITHUB_OUTPUT"
-          const { readFileSync } = require('node:fs');
-          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
-          const manifest = JSON.parse(readFileSync('plugin.manifest.json', 'utf8'));
-          const plugin = JSON.parse(readFileSync('.codex-plugin/plugin.json', 'utf8'));
-          if (pkg.version !== manifest.version || pkg.version !== plugin.version) {
-            throw new Error(`release versions disagree: package=${pkg.version}, manifest=${manifest.version}, plugin=${plugin.version}`);
-          }
-          if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== `v${pkg.version}`) {
-            throw new Error(`tag ${process.env.GITHUB_REF_NAME} does not match package v${pkg.version}`);
-          }
-          console.log(`name=${pkg.name}`);
-          console.log(`version=${pkg.version}`);
-          console.log(`tag=${pkg.version.includes('-') ? 'alpha' : 'latest'}`);
-          NODE
-
-      - name: Check registry
-        id: registry
-        run: |
-          if npm view "${{ steps.release.outputs.name }}@${{ steps.release.outputs.version }}" version >/dev/null 2>&1; then
-            echo "already_published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "already_published=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Publish to npm
-        if: steps.registry.outputs.already_published != 'true'
-        run: npm publish ./artifacts/*.tgz --access public --tag "${{ steps.release.outputs.tag }}"
+        if: steps.release.outputs.publish == 'true'
+        run: npm publish ./artifacts/*.tgz --access public --provenance --tag "$NPM_TAG"
+        env:
+          NPM_TAG: ${{ steps.release.outputs.npm_tag }}
 
       - name: Verify registry version
+        if: steps.release.outputs.publish == 'true'
         run: |
-          for _ in {1..12}; do
-            actual="$(npm view "${{ steps.release.outputs.name }}@${{ steps.release.outputs.version }}" version 2>/dev/null || true)"
-            test "$actual" = "${{ steps.release.outputs.version }}" && exit 0
+          for _ in {1..60}; do
+            actual="$(npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version 2>/dev/null || true)"
+            test "$actual" = "$PACKAGE_VERSION" && exit 0
             sleep 5
           done
           exit 1
+        env:
+          PACKAGE_NAME: ${{ steps.release.outputs.name }}
+          PACKAGE_VERSION: ${{ steps.release.outputs.version }}
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.release.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-tarball
           path: artifacts/*.tgz
 
       - name: Create GitHub Release
-        if: steps.registry.outputs.already_published != 'true'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          tag_name: v${{ steps.release.outputs.version }}
-          target_commitish: ${{ github.sha }}
-          files: artifacts/*.tgz
-          generate_release_notes: true
+        if: steps.release.outputs.publish == 'true'
+        # Create only: a concurrent release fails instead of editing notes/assets.
+        run: gh release create "$RELEASE_TAG" ./artifacts/*.tgz --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.release.outputs.release_tag }}

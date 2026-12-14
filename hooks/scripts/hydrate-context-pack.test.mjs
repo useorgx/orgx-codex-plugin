@@ -685,3 +685,67 @@ test(
     }
   }
 );
+
+test("a native session requires a digest-bound Wizard acknowledgement and no directory fallback", async () => {
+  const calls = [];
+  const projectDir = mkdtempSync(join(tmpdir(), "orgx-session-v2-"));
+  try {
+    const result = await main({
+      env: { ORGX_API_KEY: "fixture", ORGX_INITIATIVE_ID: "initiative-1" },
+      stdinText: JSON.stringify({ cwd: projectDir, thread_id: "native-1" }),
+      fetchImpl: async () => response({ sessionWorkContext: appSessionWorkContext }),
+      spawnImpl: successfulWizard(calls),
+    });
+    assert.equal(result.session_context.activated, false);
+    assert.equal(result.session_context.reason, "wizard_session_mismatch");
+    assert.equal(calls.length, 1);
+    const args = calls[0].args;
+    assert.equal(args[args.indexOf("--source-client") + 1], "codex");
+    assert.equal(args[args.indexOf("--session-id") + 1], "native-1");
+    assert.match(args[args.indexOf("--context-sha256") + 1], /^[a-f0-9]{64}$/);
+    const cleared = await clearSessionWorkContext({
+      projectDir, sessionId: "native-1", spawnImpl: successfulWizard(calls),
+    });
+    assert.equal(cleared.cleared, false);
+    assert.equal(cleared.reason, "wizard_session_mismatch");
+    assert.ok(calls[1].args.includes("native-1"));
+  } finally {
+    rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test("invalid native IDs never fall back to a shared launch lease", async () => {
+  const result = await main({ stdinText: JSON.stringify({ session_id: "--cwd" }) });
+  assert.equal(result.skipped, "invalid_session_id");
+});
+
+test("real Wizard isolates two Codex sessions in the same directory", {
+  skip: process.env.ORGX_RUN_WIZARD_INTEGRATION !== "1",
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), "orgx-codex-scope-"));
+  const projectDir = join(root, "project");
+  mkdirSync(projectDir);
+  const env = {
+    PATH: process.env.PATH, HOME: join(root, "home"),
+    XDG_CONFIG_HOME: join(root, "config"), ORGX_TELEMETRY_DISABLED: "1",
+    ORGX_SESSION_CONTEXT_ACTIVATION_TIMEOUT_MS: "10000",
+  };
+  try {
+    for (const sessionId of ["native-1", "native-2"]) {
+      const result = await activateSessionWorkContext({
+        context: appSessionWorkContext, projectDir, sessionId, env,
+      });
+      assert.deepEqual(result, { activated: true, reason: "wizard_activated" });
+    }
+    const cleared = await clearSessionWorkContext({ projectDir, sessionId: "native-1", env });
+    assert.equal(cleared.cleared, true);
+    const second = spawnSync("orgx-wizard", ["sessions", "context", "show", "--cwd", projectDir,
+      "--source-client", "codex", "--session-id", "native-2", "--json"], {
+      encoding: "utf8", env: credentialFreeWizardEnvironment(env),
+    });
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(JSON.parse(second.stdout).sessionId, "native-2");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

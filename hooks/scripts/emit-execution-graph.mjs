@@ -8,7 +8,7 @@
  * get that data to OrgX is `orgx-work-graph-reconcile.mjs --post`. So the
  * architecturally-correct place to emit the execution graph is the SAME
  * reconcile pass: derive a deterministic graph from the spooled records and
- * POST it to /api/client/live/execution-graph, right alongside the Work Graph
+ * POST it to /api/v1/live/execution-graph, right alongside the Work Graph
  * report.
  *
  * The records are the real signal — one `step` node per spooled tool event;
@@ -116,15 +116,16 @@ export function buildExecutionGraphEvent({ records, env, sessionId }) {
     metadata: { emitter: "orgx-codex-plugin", via: "work-graph-reconcile" },
   };
 
+  // A run ID identifies one attempt. Retain the native conversation even
+  // for run-bound reports so the server can resolve both independently.
+  if (sessionId) event.session = { conversation_id: sessionId, client_name: sourceClient };
   const runId = pickString(env.ORGX_RUN_ID);
   if (runId) {
     event.run_id = runId;
   } else {
-    event.correlation_id = clampStr(
-      pickString(sessionId, env.ORGX_CORRELATION_ID) ||
-        `${sourceClient}-${initiativeId}`,
-      120
-    );
+    const id = pickString(sessionId, env.ORGX_CORRELATION_ID);
+    if (!id) return null;
+    event.correlation_id = id.length <= 120 ? id : payloadDigest(id);
   }
 
   return event;
@@ -160,7 +161,7 @@ export async function postExecutionGraph({
   const uid = pickString(userId);
   if (uid) headers["X-Orgx-User-Id"] = uid;
 
-  const response = await fetchImpl(`${normalizedBaseUrl}/api/client/live/execution-graph`, {
+  const response = await fetchImpl(`${normalizedBaseUrl}/api/v1/live/execution-graph`, {
     method: "POST",
     headers,
     body: bodyText,
@@ -190,12 +191,22 @@ export async function maybeEmitExecutionGraph({
   if (!apiKey) return { skipped: "missing_api_key" };
   if (!pickString(env.ORGX_INITIATIVE_ID)) return { skipped: "missing_initiative_id" };
 
-  const sessionId = pickString(
-    Array.isArray(records) ? records.find((r) => r && r.session_id)?.session_id : undefined,
-    env.ORGX_SESSION_ID
+  // A reconciler can read many sessions in one outbox. Only attribute a
+  // homogeneous batch or an explicitly selected session to this initiative.
+  const source = pickString(env.ORGX_SOURCE_CLIENT) || "codex";
+  if (!VALID_SOURCE_CLIENTS.has(source)) return { skipped: "unknown_client" };
+  const requested = pickString(env.ORGX_SESSION_ID);
+  const batch = (Array.isArray(records) ? records : []).filter((row) =>
+    row?.source_client === source && (!requested || row.session_id === requested)
   );
+  if (!batch.length) return { skipped: "missing_session" };
+  const ids = new Set(batch.map((row) => row.session_id));
+  if (ids.size !== 1) return { skipped: "ambiguous_session" };
+  const [sessionId] = ids;
+  if (typeof sessionId !== "string" || !/^[a-zA-Z0-9_.:-]{1,255}$/.test(sessionId) ||
+      /^unknown-session-/.test(sessionId)) return { skipped: "invalid_session" };
 
-  const event = buildExecutionGraphEvent({ records, env, sessionId });
+  const event = buildExecutionGraphEvent({ records: batch, env, sessionId });
   if (!event) return { skipped: "no_event" };
 
   try {

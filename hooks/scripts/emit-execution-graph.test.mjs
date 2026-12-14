@@ -93,7 +93,7 @@ test("maybeEmitExecutionGraph: enabled + configured POSTs the derived graph", as
     fetchImpl,
   });
   assert.equal(res.emitted, true);
-  assert.equal(postedUrl, "https://useorgx.com/api/client/live/execution-graph");
+  assert.equal(postedUrl, "https://useorgx.com/api/v1/live/execution-graph");
   assert.equal(postedBody.source_client, "codex");
   assert.equal(postedBody.initiative_id, "9e52303c-430a-4472-a5ae-ec3ab169e4f3");
 });
@@ -139,4 +139,47 @@ test("postExecutionGraph: Idempotency-Key is stable per run + graph bytes", asyn
     executionGraphIdempotencyKey({ ...event, run_id: "run-7" }, seen[0].body),
     /^execution-graph:run-7:/
   );
+});
+
+test("a run-bound graph retains the exact native session and excludes unrelated records", async () => {
+  const env = {
+    ORGX_API_KEY: "k", ORGX_INITIATIVE_ID: "i", ORGX_RUN_ID: "r",
+    ORGX_EMIT_EXECUTION_GRAPH: "1", ORGX_SESSION_ID: "s1",
+  };
+  const batch = [...records,
+    { ...records[1], session_id: "s2" },
+    { ...records[1], source_client: "claude-code" }];
+  let body;
+  await maybeEmitExecutionGraph({
+    records: batch, env,
+    fetchImpl: async (_url, init) => {
+      body = JSON.parse(init.body);
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  assert.equal(body.run_id, "r");
+  assert.deepEqual(body.session, { client_name: "codex", conversation_id: "s1" });
+  assert.equal(body.nodes.length, 4);
+});
+
+test("mixed or invented session IDs never produce a graph for the first worker", async () => {
+  const env = { ORGX_API_KEY: "k", ORGX_INITIATIVE_ID: "i", ORGX_EMIT_EXECUTION_GRAPH: "1" };
+  for (const [batch, expected] of [
+    [[...records, { ...records[1], session_id: "s2" }], "ambiguous_session"],
+    [[{ ...records[1], session_id: "unknown-session-1" }], "invalid_session"],
+    [[{ ...records[1], source_client: "claude-code" }], "missing_session"],
+  ]) {
+    const result = await maybeEmitExecutionGraph({
+      env, records: batch, fetchImpl: async () => { throw Error("unexpected write"); },
+    });
+    assert.equal(result.skipped, expected);
+  }
+});
+
+test("long native identities never collide through prefix truncation", () => {
+  const env = { ORGX_INITIATIVE_ID: "i" };
+  const ids = ["a", "b"].map(x => "s".repeat(120) + x);
+  const events = ids.map(sessionId => buildExecutionGraphEvent({ records, env, sessionId }));
+  assert.notEqual(events[0].correlation_id, events[1].correlation_id);
+  assert.equal(events[0].session.conversation_id, ids[0]);
 });

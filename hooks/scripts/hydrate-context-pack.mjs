@@ -11,7 +11,7 @@
  * Every failure is visible in the return value and fails open for Codex.
  */
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -375,7 +375,30 @@ export function isDirectRun({
   }
 }
 
-function parseWizardAcknowledgement(stdout, projectDir) {
+// Match Wizard's canonical JSON digest. Inputs are parsed JSON, not JS
+// objects with custom serialization or unbounded transcript contents.
+function canonical(value) {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (!isRecord(value)) return JSON.stringify(value);
+  return "{" + Object.keys(value).sort().map(
+    key => JSON.stringify(key) + ":" + canonical(value[key])
+  ).join(",") + "}";
+}
+
+function validSession(id) {
+  return typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,499}$/.test(id);
+}
+
+function bindingArgs(sessionId) {
+  return sessionId ? ["--source-client", "codex", "--session-id", sessionId] : [];
+}
+
+function matchesSession(value, sessionId) {
+  return value.ackVersion === "orgx-session-work-context-ack/v1" &&
+    value.sourceClient === "codex" && value.sessionId === sessionId;
+}
+
+function parseWizardAcknowledgement(stdout, projectDir, sessionId, digest) {
   try {
     const value = JSON.parse(stdout);
     if (!isRecord(value) || value.ready !== true || value.state !== "ready") {
@@ -384,13 +407,18 @@ function parseWizardAcknowledgement(stdout, projectDir) {
     if (!pathsReferToSameDirectory(value.cwd, projectDir)) {
       return { activated: false, reason: "wizard_cwd_mismatch" };
     }
+    if (sessionId && (!matchesSession(value, sessionId) ||
+        value.activationVersion !== "orgx-session-work-context-activation/v2" ||
+        value.contextSha256 !== digest)) {
+      return { activated: false, reason: "wizard_session_mismatch" };
+    }
     return { activated: true, reason: "wizard_activated" };
   } catch {
     return { activated: false, reason: "wizard_unverified" };
   }
 }
 
-function parseWizardClearAcknowledgement(stdout, projectDir) {
+function parseWizardClearAcknowledgement(stdout, projectDir, sessionId) {
   try {
     const value = JSON.parse(stdout);
     if (!isRecord(value) || value.ready !== false || value.state !== "missing") {
@@ -398,6 +426,9 @@ function parseWizardClearAcknowledgement(stdout, projectDir) {
     }
     if (!pathsReferToSameDirectory(value.cwd, projectDir)) {
       return { cleared: false, reason: "wizard_cwd_mismatch" };
+    }
+    if (sessionId && !matchesSession(value, sessionId)) {
+      return { cleared: false, reason: "wizard_session_mismatch" };
     }
     return {
       cleared: true,
@@ -484,6 +515,7 @@ function runWizardJsonCommand({
 /** Forward the exact server object to Wizard's supported activation seam. */
 export async function activateSessionWorkContext({
   context,
+  sessionId,
   projectDir,
   env = process.env,
   spawnImpl = spawn,
@@ -497,6 +529,12 @@ export async function activateSessionWorkContext({
     return { activated: false, reason: "context_invalid" };
   }
 
+  if (sessionId !== undefined && !validSession(sessionId)) {
+    return { activated: false, reason: "invalid_session_id" };
+  }
+  const digest = sessionId
+    ? createHash("sha256").update(canonical(context)).digest("hex")
+    : undefined;
   return runWizardJsonCommand({
     args: [
       "sessions",
@@ -506,23 +544,29 @@ export async function activateSessionWorkContext({
       "-",
       "--cwd",
       projectDir,
+      ...bindingArgs(sessionId),
+      ...(digest ? ["--context-sha256", digest] : []),
       "--json",
     ],
     input: JSON.stringify(context),
     projectDir,
     env,
     spawnImpl,
-    parseSuccess: parseWizardAcknowledgement,
+    parseSuccess: (out, cwd) => parseWizardAcknowledgement(out, cwd, sessionId, digest),
   });
 }
 
 /** Prevent a prior exact-cwd activation surviving a definitive empty response. */
 export async function clearSessionWorkContext({
   projectDir,
+  sessionId,
   env = process.env,
   spawnImpl = spawn,
 } = {}) {
   if (!projectDir) return { cleared: false, reason: "project_directory_unavailable" };
+  if (sessionId !== undefined && !validSession(sessionId)) {
+    return { cleared: false, reason: "invalid_session_id" };
+  }
   return runWizardJsonCommand({
     args: [
       "sessions",
@@ -530,13 +574,14 @@ export async function clearSessionWorkContext({
       "clear",
       "--cwd",
       projectDir,
+      ...bindingArgs(sessionId),
       "--json",
     ],
     operation: "clear",
     projectDir,
     env,
     spawnImpl,
-    parseSuccess: parseWizardClearAcknowledgement,
+    parseSuccess: (out, cwd) => parseWizardClearAcknowledgement(out, cwd, sessionId),
   });
 }
 
@@ -599,6 +644,11 @@ export async function main({
 } = {}) {
   try {
     const payload = parseHookPayload(stdinText);
+    const sessionId = payload.session_id ?? payload.sessionId ??
+      payload.conversation_id ?? payload.conversationId ?? payload.thread_id ?? payload.threadId;
+    if (sessionId !== undefined && !validSession(sessionId)) {
+      return { ok: true, skipped: "invalid_session_id" };
+    }
     const activeProjectDir = resolveProjectDirectory(payload, env, projectDir);
     if (!activeProjectDir || !existsSync(activeProjectDir)) {
       return { ok: true, skipped: "project_directory_unavailable" };
@@ -658,6 +708,7 @@ export async function main({
     if (!isRecord(context)) {
       removePendingContext(activeProjectDir);
       const clearance = await clearSessionWorkContext({
+        sessionId,
         projectDir: activeProjectDir,
         env,
         spawnImpl,
@@ -685,6 +736,7 @@ export async function main({
     ) {
       removePendingContext(activeProjectDir);
       const clearance = await clearSessionWorkContext({
+        sessionId,
         projectDir: activeProjectDir,
         env,
         spawnImpl,
@@ -708,6 +760,7 @@ export async function main({
     }
 
     const activation = await activateSessionWorkContext({
+      sessionId,
       context,
       projectDir: activeProjectDir,
       env,
