@@ -1,14 +1,17 @@
 {
   "plugin_name": "@useorgx/codex-plugin",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "manifest_fingerprint": "",
   "signature": "",
   "capabilities": [
     "gateway:drive",
     "plugin:heartbeat",
     "plugin:runtime_hooks",
-    "work_graph:reconcile"
+    "work_graph:reconcile",
+    "hooks:opt-in-cross-review"
   ],
-  "driver_ids": ["codex"],
+  "driver_ids": [
+    "codex"
+  ],
   "notes": "fingerprint + signature are stamped by scripts/stamp-manifest.mjs in the release workflow immediately before npm pack; dev builds ship empty and receive 'degraded' status from the OrgX server in permissive mode."
 }
