@@ -393,8 +393,23 @@ function commandHandlers(entries, eventName) {
 }
 
 const hookEvents = Object.keys(codexHooks.hooks);
-if (hookEvents.length !== 1 || hookEvents[0] !== 'SessionStart') {
-  fail('plugin hooks must hydrate SessionStart only; Wizard owns all session capture');
+if (hookEvents.sort().join() !== 'SessionStart,Stop,UserPromptSubmit') {
+  fail('plugin hooks must be SessionStart hydration and opt-in cross-review only; Wizard owns all session capture');
+}
+for (const eventName of ['UserPromptSubmit', 'Stop']) {
+  const handlers = commandHandlers(codexHooks.hooks[eventName], eventName);
+  if (
+    handlers.length !== 1 ||
+    handlers[0].command !==
+      'f="${PLUGIN_ROOT}/scripts/cross-review/cli.mjs"; [ -f "$f" ] && command -v node >/dev/null 2>&1 || exit 0; node "$f" hook --client codex'
+  ) {
+    fail(`${eventName} must run only opt-in cross-review`);
+  }
+}
+for (const file of ['cli.mjs', 'pair.mjs', 'paths.mjs', 'redact.mjs', 'secret-rules.json']) {
+  if (!existsSync(resolve(root, 'scripts', 'cross-review', file))) {
+    fail(`missing scripts/cross-review/${file}`);
+  }
 }
 
 const sessionStartEntries = commandHandlers(

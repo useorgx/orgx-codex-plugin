@@ -9,6 +9,33 @@ Codex plugin package for OrgX:
 - Native first-turn context hydration plus Wizard-owned session capture
 - Install-surface metadata for Codex plugin directories and local marketplaces
 
+## Have Claude Code review what Codex writes
+
+In a terminal:
+
+```bash
+codex plugin marketplace add useorgx/orgx-codex-plugin
+codex plugin add orgx-codex-plugin@orgx-local
+```
+
+Start Codex in your repository, type `/hooks` and trust the OrgX hooks, then say
+**"turn on cross-review with Opus"**. Codex skips the hooks until you trust them.
+
+When Codex finishes a change, Claude Code reads your request and the change, and any
+problem goes straight back to Codex to fix. It stops after 2 reviews for each
+thing you ask. It needs both programs on the same computer, both signed in,
+Node.js 18 or later, and macOS or Linux. It needs no OrgX account.
+
+- It is off until you turn it on, one repository at a time.
+- "NOT reviewed" means the review could not run, with the reason. It is never a
+  pass, and that change is included in the next review.
+- Each review uses your own Claude Code plan or key. Messages that change no files
+  cost nothing.
+- Your requests and the change go to Claude Code, with recognized secrets masked, and
+  it can read the repository's files. Nothing from it is sent to OrgX. Its
+  notes stay in `~/.orgx/cross-review`.
+- It does not run in cloud sessions, on the web or on a phone.
+
 ## Why this plugin exists
 
 This repo packages the OrgX setup that Codex needs into the structure described
@@ -78,7 +105,8 @@ connection when its callable inventory differs from the selected profile.
 
 ## Runtime hooks and first-turn context
 
-The plugin owns one native `SessionStart` adapter at `hooks/hooks.json`. It
+Besides the opt-in cross-review hooks, the plugin owns one native `SessionStart`
+adapter at `hooks/hooks.json`. It
 fetches `/api/v1/context-pack` for the exact configured workspace, initiative,
 workstream, and task hierarchy, writes the bounded result to
 `.codex/orgx-context-pack.json` with mode `0600`, and returns Codex

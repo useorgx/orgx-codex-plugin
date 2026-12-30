@@ -1,5 +1,5 @@
 {
-  "description": "Hydrate accepted OrgX context into the first Codex turn; Wizard owns all session capture.",
+  "description": "Hydrate accepted OrgX context into the first Codex turn; Wizard owns all session capture. Cross-review hooks act only in repositories where the person turned it on.",
   "hooks": {
     "SessionStart": [
       {
@@ -11,6 +11,31 @@
             "timeout": 8,
             "statusMessage": "Loading accepted OrgX context",
             "additionalContextLimit": 2048
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${PLUGIN_ROOT}/scripts/cross-review/cli.mjs\"; [ -f \"$f\" ] && command -v node >/dev/null 2>&1 || exit 0; node \"$f\" hook --client codex",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${PLUGIN_ROOT}/scripts/cross-review/cli.mjs\"; [ -f \"$f\" ] && command -v node >/dev/null 2>&1 || exit 0; node \"$f\" hook --client codex",
+            "timeout": 900,
+            "statusMessage": "Cross-review: Claude Code is checking for changes, if it is on here"
           }
         ]
       }
